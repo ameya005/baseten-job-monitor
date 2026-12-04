@@ -4,11 +4,12 @@
 # <swiftbar.hideRunInTerminal>true</swiftbar.hideRunInTerminal>
 # <swiftbar.hideDisablePlugin>true</swiftbar.hideDisablePlugin>
 
-"""SwiftBar streaming plugin: Baseten training jobs, AWS EC2 dev boxes, and
-this Mac, all in one menu bar item.
+"""SwiftBar streaming plugin: Baseten training jobs, Modal apps & GPUs, AWS EC2
+dev boxes, and this Mac, all in one menu bar item.
 
-This plugin stays running. Three background threads feed one menu:
+This plugin stays running. Four background threads feed one menu:
   * Baseten: `truss train view` once a minute.
+  * Modal: `modal` (or `uvx modal`) app/container/billing status once a minute.
   * AWS: EC2 instance state once a minute, plus one SSH session per running
     box that reports CPU, RAM, disk and GPU usage.
   * Local: `top` / `ps` on this Mac.
@@ -34,11 +35,13 @@ Security model:
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import configparser
 import json
 import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -71,17 +74,21 @@ ALLOWED_KEYS = {
     "BTMON_DEV_BOXES",
     "BTMON_SSH_USER",
     "BTMON_SSH_KEY",
-    "BTMON_PINNED",   # instance ID / Name tag of a box, or "baseten" / "local"
+    "BTMON_PINNED",   # instance ID / Name tag of a box, or "baseten" / "modal" / "local"
     "BTMON_USAGE_INTERVAL",  # seconds between usage samples (and menu redraws)
+    "MODAL_PROFILE",
+    "MODAL_ENVIRONMENT",
 }
 # Credentials belong to the AWS CLI's own credential chain, never to this file.
-SPECIAL_PINS = {"baseten", "local"}   # non-EC2 things that can sit in the menu bar
+SPECIAL_PINS = {"baseten", "modal", "local"}   # non-EC2 things that can sit in the menu bar
 
 FORBIDDEN_KEYS = {
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
     "AWS_SECURITY_TOKEN",
+    "MODAL_TOKEN_ID",
+    "MODAL_TOKEN_SECRET",
 }
 
 INSTANCE_ID_RE = re.compile(r"i-[0-9a-f]{8,17}")
@@ -90,10 +97,15 @@ SSH_USER_RE = re.compile(r"[A-Za-z0-9._\-]{1,32}")
 HOST_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.\-]{0,252}[A-Za-z0-9])?")
 PROFILE_RE = re.compile(r"[A-Za-z0-9._\-]{1,64}")
 REGION_RE = re.compile(r"[a-z]{2}(-[a-z]+)+-\d")
+MODAL_APP_ID_RE = re.compile(r"ap-[A-Za-z0-9]{10,32}")
+MODAL_CONTAINER_ID_RE = re.compile(r"(?:ta|sb)-[A-Za-z0-9]{10,32}")
 
 AWS_TIMEOUT = 25           # seconds for a single aws CLI call
 EC2_POLL_INTERVAL = 60     # seconds between EC2 state polls
 EC2_RETRY_INTERVAL = 10    # faster re-check while signed out or erroring, so sign-in shows up quickly
+MODAL_POLL_INTERVAL = 60   # seconds between Modal CLI polls
+MODAL_RETRY_INTERVAL = 15  # faster re-check while signed out or erroring
+MODAL_TIMEOUT = 30         # seconds for a single modal CLI call
 # How often usage (CPU/RAM/GPU/processes) is sampled on each box and on this
 # Mac, and how often the menu redraws. Chosen from the dropdown; stored as
 # BTMON_USAGE_INTERVAL. 10s is a light touch on the boxes; pick 2s when you
@@ -131,6 +143,8 @@ def load_config() -> dict:
         "ssh_key": "",
         "pinned": "",
         "usage_interval": DEFAULT_USAGE_INTERVAL,
+        "modal_profile": "",
+        "modal_env": "",
         "configured": False,
         "error": "",
         "warnings": [],
@@ -154,7 +168,7 @@ def load_config() -> dict:
                     if key in FORBIDDEN_KEYS:
                         cfg["error"] = (
                             f"{key} found in aws.env (line {lineno}). Credentials must not be "
-                            "stored here; sign in with the AWS CLI instead."
+                            "stored here; sign in with the CLI instead."
                         )
                         return cfg
                     if key in ALLOWED_KEYS:
@@ -168,6 +182,37 @@ def load_config() -> dict:
     for key in ALLOWED_KEYS:
         if os.environ.get(key):
             values[key] = os.environ[key]
+
+    pinned = values.get("BTMON_PINNED", "").strip()
+    if pinned and pinned not in SPECIAL_PINS and not (INSTANCE_ID_RE.fullmatch(pinned) or INSTANCE_NAME_RE.fullmatch(pinned)):
+        cfg["warnings"].append("Ignoring BTMON_PINNED: unexpected characters")
+        pinned = ""
+
+    usage_interval = DEFAULT_USAGE_INTERVAL
+    raw_interval = values.get("BTMON_USAGE_INTERVAL", "").strip()
+    if raw_interval:
+        if raw_interval.isdigit() and int(raw_interval) in USAGE_INTERVAL_CHOICES:
+            usage_interval = int(raw_interval)
+        else:
+            cfg["warnings"].append(
+                f"Ignoring BTMON_USAGE_INTERVAL={raw_interval[:10]}: use one of {', '.join(map(str, USAGE_INTERVAL_CHOICES))}"
+            )
+
+    modal_profile = values.get("MODAL_PROFILE", "").strip()
+    if modal_profile and not PROFILE_RE.fullmatch(modal_profile):
+        cfg["warnings"].append("Ignoring MODAL_PROFILE: unexpected characters")
+        modal_profile = ""
+    modal_env = values.get("MODAL_ENVIRONMENT", "").strip()
+    if modal_env and not PROFILE_RE.fullmatch(modal_env):
+        cfg["warnings"].append("Ignoring MODAL_ENVIRONMENT: unexpected characters")
+        modal_env = ""
+
+    cfg.update(
+        pinned=pinned,
+        usage_interval=usage_interval,
+        modal_profile=modal_profile,
+        modal_env=modal_env,
+    )
 
     boxes_raw = values.get("BTMON_DEV_BOXES", "")
     if not boxes_raw:
@@ -210,24 +255,9 @@ def load_config() -> dict:
                 cfg["warnings"].append(f"SSH key {problem}; run chmod 600 on it")
                 ssh_key = ""
 
-    pinned = values.get("BTMON_PINNED", "").strip()
-    if pinned and pinned not in SPECIAL_PINS and not (INSTANCE_ID_RE.fullmatch(pinned) or INSTANCE_NAME_RE.fullmatch(pinned)):
-        cfg["warnings"].append("Ignoring BTMON_PINNED: unexpected characters")
-        pinned = ""
-
-    usage_interval = DEFAULT_USAGE_INTERVAL
-    raw_interval = values.get("BTMON_USAGE_INTERVAL", "").strip()
-    if raw_interval:
-        if raw_interval.isdigit() and int(raw_interval) in USAGE_INTERVAL_CHOICES:
-            usage_interval = int(raw_interval)
-        else:
-            cfg["warnings"].append(
-                f"Ignoring BTMON_USAGE_INTERVAL={raw_interval[:10]}: use one of {', '.join(map(str, USAGE_INTERVAL_CHOICES))}"
-            )
-
     cfg.update(
         profile=profile, region=region, ssh_user=ssh_user, ssh_key=ssh_key,
-        pinned=pinned, usage_interval=usage_interval, configured=True,
+        configured=True,
     )
     return cfg
 
@@ -747,6 +777,20 @@ class State:
         self.streams: dict[str, MetricsStream] = {}
         self.last_poll = 0.0
         self.bt = {"jobs": [], "projects": [], "error": "", "at": 0.0}
+        self.modal = {
+            "configured": False,
+            "workspace": "",
+            "env": "",
+            "apps": [],
+            "containers": [],
+            "billing_summary": None,
+            "today_spend": None,
+            "app_spend": {},
+            "error": "",
+            "auth_error": False,
+            "at": 0.0,
+        }
+        self.modal_info_cache: dict[str, dict] = {}
         self.local_ident = local_identity()
         self.local: dict | None = None
         self.local_at = 0.0
@@ -759,6 +803,15 @@ class State:
         res = fetch_baseten()
         with self.lock:
             self.bt = {**res, "at": time.time()}
+
+    def poll_modal(self) -> None:
+        with self.lock:
+            cfg = dict(self.cfg)
+            cache = dict(self.modal_info_cache)
+        res, new_cache = fetch_modal(cfg, cache)
+        with self.lock:
+            self.modal_info_cache = new_cache
+            self.modal = {**res, "at": time.time()}
 
     def poll_local(self) -> None:
         m = fetch_local_metrics(self.local_ident)
@@ -811,6 +864,7 @@ class State:
                 "metrics_err": dict(self.metrics_err),
                 "last_poll": self.last_poll,
                 "bt": dict(self.bt),
+                "modal": dict(self.modal),
                 "local_ident": self.local_ident,
                 "local": self.local,
                 "local_at": self.local_at,
@@ -1085,6 +1139,330 @@ def fetch_baseten() -> dict:
         return {"jobs": [], "projects": [], "error": f"truss exited {result.returncode}: {tail[-1][:160] if tail else ''}"}
     projects = parse_projects(raw)
     return {"jobs": parse_active_jobs(raw, projects), "projects": projects, "error": ""}
+
+
+# --------------------------------------------------------------------------
+# Modal (via modal CLI or uvx modal)
+# --------------------------------------------------------------------------
+
+_NON_GPU_BILLING_RESOURCES = {
+    "cpu",
+    "memory",
+    "network egress",
+    "storage",
+    "volumes",
+    "ephemeral disk",
+    "disk",
+}
+
+
+def _modal_has_credentials() -> bool:
+    if os.path.isfile(os.path.expanduser("~/.modal.toml")):
+        return True
+    if os.environ.get("MODAL_TOKEN_ID") and os.environ.get("MODAL_TOKEN_SECRET"):
+        return True
+    return bool(os.environ.get("MODAL_OAUTH_REFRESH_TOKEN"))
+
+
+def _modal_base_cmd() -> list[str] | None:
+    if shutil.which("modal"):
+        return ["modal"]
+    if shutil.which("uvx") and _modal_has_credentials():
+        return ["uvx", "modal"]
+    return None
+
+
+def _modal_env(cfg: dict) -> dict[str, str]:
+    env = dict(os.environ)
+    env["COLUMNS"] = "400"
+    if cfg.get("modal_profile"):
+        env["MODAL_PROFILE"] = cfg["modal_profile"]
+    if cfg.get("modal_env"):
+        env["MODAL_ENVIRONMENT"] = cfg["modal_env"]
+    return env
+
+
+def _run_modal(
+    base: list[str], args: list[str], cfg: dict, timeout: int = MODAL_TIMEOUT
+) -> tuple[int, str, str]:
+    try:
+        result = subprocess.run(
+            base + args,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=_modal_env(cfg),
+        )
+    except FileNotFoundError:
+        return 127, "", "modal CLI not found in PATH"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"modal timed out after {timeout}s"
+    return result.returncode, result.stdout, result.stderr
+
+
+def _modal_looks_like_auth_error(text: str) -> bool:
+    s = text.lower()
+    return any(
+        needle in s
+        for needle in (
+            "token missing",
+            "could not authenticate",
+            "autherror",
+            "modal token new",
+            "modal setup",
+            "invalid token",
+            "authentication failure",
+            "unauthorized",
+        )
+    )
+
+
+def _safe_float(val: object) -> float | None:
+    if val is None or val == "":
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _safe_int(val: object, default: int = 0) -> int:
+    try:
+        return int(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+
+
+def _format_usd(val: object, signed: bool = False) -> str:
+    num = _safe_float(val)
+    if num is None:
+        return ""
+    if 0 < abs(num) < 0.01:
+        return "-<$0.01" if num < 0 else "<$0.01"
+    if num < 0:
+        return f"-${abs(num):,.2f}"
+    return f"+${num:,.2f}" if signed else f"${num:,.2f}"
+
+
+def _modal_is_active_app(app: dict) -> bool:
+    state = (app.get("state") or "").lower()
+    tasks = _safe_int(app.get("tasks"))
+    return tasks > 0 or state in ("ephemeral", "ephemeral (detached)", "initializing...", "stopping...")
+
+
+def _modal_extract_gpus(
+    app: dict, info: dict | None, app_spend: dict | None
+) -> tuple[int, str, list[str]]:
+    """Return (active_gpu_count, short_gpu_label, function_hardware_lines)."""
+    tasks = _safe_int(app.get("tasks"))
+    billed_gpus: list[str] = []
+    if app_spend:
+        billed_gpus = [
+            res
+            for res, cost in sorted(
+                app_spend.get("resources", {}).items(), key=lambda kv: -kv[1]
+            )
+            if res.strip().lower() not in _NON_GPU_BILLING_RESOURCES and cost > 0
+        ]
+
+    fn_specs: list[tuple[str, int, list[str], str]] = []
+    fn_summaries: list[str] = []
+    if info:
+        for kind, section in (("fn", info.get("functions") or {}), ("srv", info.get("servers") or {})):
+            if not isinstance(section, dict):
+                continue
+            for name, entry in section.items():
+                summary = (entry or {}).get("summary") or {}
+                gpu_cfg = summary.get("gpu_config") or []
+                tags = []
+                if kind == "srv":
+                    tags.append("server")
+                if summary.get("web_function"):
+                    tags.append("web")
+                tag_str = f" ({', '.join(tags)})" if tags else ""
+                if gpu_cfg:
+                    count = _safe_int(gpu_cfg[0].get("count"))
+                    types = [g.get("gpu_type", "") for g in gpu_cfg if g.get("gpu_type")]
+                    type_desc = "/".join(types) if types else "GPU"
+                    fn_specs.append((name, count, types, type_desc))
+                    fn_summaries.append(f"{name}: {count} × {type_desc} GPU{tag_str}")
+                else:
+                    fn_summaries.append(f"{name}: CPU{tag_str}")
+
+    if fn_specs:
+        chosen_count, chosen_type = fn_specs[0][1], (fn_specs[0][2][0] if fn_specs[0][2] else "GPU")
+        if billed_gpus:
+            for _name, cnt, types, _desc in fn_specs:
+                matched = next((bg for bg in billed_gpus if bg in types), None)
+                if matched:
+                    chosen_count, chosen_type = cnt, matched
+                    break
+        active_gpus = tasks * chosen_count if tasks > 0 else 0
+        label_count = active_gpus if tasks > 0 else chosen_count
+        gpu_label = f"{label_count}x{chosen_type}" if label_count else chosen_type
+        return active_gpus, gpu_label, fn_summaries
+
+    if billed_gpus:
+        return 0, "/".join(billed_gpus[:2]), fn_summaries
+    return 0, "", fn_summaries
+
+
+def fetch_modal(cfg: dict, info_cache: dict[str, dict]) -> tuple[dict, dict[str, dict]]:
+    """Query Modal CLI for apps, containers, GPUs, and billing."""
+    empty = {
+        "configured": False,
+        "workspace": "",
+        "env": "",
+        "apps": [],
+        "containers": [],
+        "billing_summary": None,
+        "today_spend": None,
+        "app_spend": {},
+        "error": "",
+        "auth_error": False,
+    }
+    base = _modal_base_cmd()
+    if base is None:
+        return empty, info_cache
+
+    out = {**empty, "configured": True}
+
+    def run_json(args: list[str]) -> tuple[int, object, str]:
+        code, stdout, stderr = _run_modal(base, args, cfg)
+        if code != 0:
+            return code, None, stderr or stdout
+        try:
+            return 0, json.loads(stdout or "null"), ""
+        except json.JSONDecodeError:
+            return 1, None, f"Invalid JSON from modal {' '.join(args[:2])}"
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        f_apps = pool.submit(run_json, ["app", "list", "--json"])
+        f_containers = pool.submit(run_json, ["container", "list", "--json"])
+        f_profiles = pool.submit(run_json, ["profile", "list", "--json"])
+        f_envs = pool.submit(run_json, ["environment", "list", "--json"])
+        f_bill_sum = pool.submit(run_json, ["billing", "summary", "--json"])
+        f_bill_today = pool.submit(
+            run_json, ["billing", "report", "--for", "today", "--show-resources", "--json"]
+        )
+
+        code_apps, apps_raw, err_apps = f_apps.result()
+        code_cont, cont_raw, _ = f_containers.result()
+        code_prof, prof_raw, _ = f_profiles.result()
+        code_envs, envs_raw, _ = f_envs.result()
+        code_bsum, bsum_raw, _ = f_bill_sum.result()
+        code_btod, btod_raw, _ = f_bill_today.result()
+
+    if code_apps != 0:
+        lines = strip_ansi(err_apps).strip().splitlines()
+        out["error"] = (lines[-1] if lines else f"modal exited {code_apps}")[:200]
+        out["auth_error"] = _modal_looks_like_auth_error(err_apps)
+        return out, info_cache
+
+    if code_prof == 0 and isinstance(prof_raw, list):
+        active_prof = next((p for p in prof_raw if p.get("active")), None) or (
+            prof_raw[0] if prof_raw else None
+        )
+        if active_prof:
+            out["workspace"] = active_prof.get("workspace") or active_prof.get("name") or ""
+    if not out["workspace"] and cfg.get("modal_profile"):
+        out["workspace"] = cfg["modal_profile"]
+
+    if code_envs == 0 and isinstance(envs_raw, list):
+        active_env = next(
+            (e for e in envs_raw if str(e.get("active", "")).lower() == "true"), None
+        )
+        if active_env:
+            out["env"] = active_env.get("name") or ""
+    if not out["env"]:
+        out["env"] = cfg.get("modal_env") or "main"
+
+    if code_bsum == 0 and isinstance(bsum_raw, dict):
+        out["billing_summary"] = bsum_raw
+
+    app_spend: dict[str, dict] = {}
+    today_resources: dict[str, float] = {}
+    today_total = 0.0
+    has_today = False
+    if code_btod == 0 and isinstance(btod_raw, list):
+        has_today = True
+        for row in btod_raw:
+            cost = _safe_float(row.get("cost")) or 0.0
+            oid = row.get("object_id") or ""
+            res = row.get("resource") or "Other"
+            today_total += cost
+            today_resources[res] = today_resources.get(res, 0.0) + cost
+            if oid:
+                entry = app_spend.setdefault(oid, {"total": 0.0, "resources": {}})
+                entry["total"] += cost
+                entry["resources"][res] = entry["resources"].get(res, 0.0) + cost
+    if has_today:
+        out["today_spend"] = {"total": today_total, "resources": today_resources}
+    out["app_spend"] = app_spend
+
+    containers = cont_raw if (code_cont == 0 and isinstance(cont_raw, list)) else []
+    out["containers"] = containers
+    containers_by_app: dict[str, list[dict]] = {}
+    for c in containers:
+        aid = c.get("app_id") or ""
+        if aid:
+            containers_by_app.setdefault(aid, []).append(c)
+
+    raw_apps = apps_raw if isinstance(apps_raw, list) else []
+    new_cache = dict(info_cache)
+    to_fetch: list[str] = []
+    stopped_fetched = 0
+    for a in raw_apps:
+        aid = a.get("app_id") or ""
+        if not MODAL_APP_ID_RE.fullmatch(aid):
+            continue
+        state = (a.get("state") or "").lower()
+        if state != "stopped":
+            to_fetch.append(aid)
+        elif aid not in new_cache and stopped_fetched < 5:
+            to_fetch.append(aid)
+            stopped_fetched += 1
+
+    if to_fetch:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            future_map = {
+                aid: pool.submit(run_json, ["app", "info", aid, "--json"])
+                for aid in to_fetch[:15]
+            }
+            for aid, fut in future_map.items():
+                c_info, data_info, _ = fut.result()
+                if c_info == 0 and isinstance(data_info, dict):
+                    new_cache[aid] = data_info
+
+    if len(new_cache) > 100:
+        keep = {a.get("app_id") for a in raw_apps}
+        new_cache = {k: v for k, v in new_cache.items() if k in keep}
+
+    enriched_apps = []
+    for a in raw_apps:
+        aid = a.get("app_id") or ""
+        info = new_cache.get(aid)
+        spend = app_spend.get(aid)
+        active_gpus, gpu_label, fn_summaries = _modal_extract_gpus(a, info, spend)
+        lifecycle = (info or {}).get("lifecycle") or {}
+        enriched_apps.append(
+            {
+                **a,
+                "tasks_int": _safe_int(a.get("tasks")),
+                "active": _modal_is_active_app(a),
+                "containers": containers_by_app.get(aid, []),
+                "active_gpus": active_gpus,
+                "gpu_label": gpu_label,
+                "fn_summaries": fn_summaries,
+                "created_by": lifecycle.get("created_by") or "",
+                "deployed_by": lifecycle.get("deployed_by") or "",
+                "version": lifecycle.get("version"),
+                "spend_today": spend,
+            }
+        )
+
+    out["apps"] = enriched_apps
+    return out, new_cache
 
 
 # --------------------------------------------------------------------------
@@ -1432,6 +1810,46 @@ def _bt_title(bt: dict) -> tuple[str, str]:
     return "BT: idle", ""
 
 
+def _modal_title(modal: dict) -> tuple[str, str]:
+    """(text, color) for the Modal part of the menu bar."""
+    if not modal.get("at"):
+        return ("Modal: …", "") if _modal_base_cmd() is not None else ("", "")
+    if not modal.get("configured"):
+        return "", ""
+    if modal.get("auth_error"):
+        return "Modal: sign in", "orange"
+    if modal.get("error"):
+        return "Modal: err", "red"
+
+    apps = modal.get("apps", [])
+    running_apps = [a for a in apps if a.get("tasks_int", 0) > 0]
+    starting_apps = [
+        a for a in apps
+        if a.get("tasks_int", 0) == 0 and (a.get("state") or "").lower() == "initializing..."
+    ]
+    total_gpus = sum(a.get("active_gpus", 0) for a in running_apps)
+    total_containers = len(modal.get("containers", []))
+    gpu_str = f" ({total_gpus} GPUs)" if total_gpus else ""
+
+    if running_apps:
+        return f"Modal: {len(running_apps)} running{gpu_str}", "green"
+    if total_containers:
+        return f"Modal: {total_containers} running", "green"
+    if starting_apps:
+        return f"Modal: {len(starting_apps)} starting", "orange"
+    return "Modal: idle", ""
+
+
+def _modal_pinned_title(modal: dict) -> tuple[str, str]:
+    text, color = _modal_title(modal)
+    if not text:
+        return "Modal: not configured", ""
+    today = modal.get("today_spend")
+    if today and today.get("total", 0) >= 0.01:
+        text += f"{SEP}Today {_format_usd(today['total'])}"
+    return text, color
+
+
 def _local_title(ident: dict, m: dict | None) -> str:
     text = _truncate(ident.get("name") or "Mac", 14)
     if m:
@@ -1481,11 +1899,14 @@ def _ec2_title(cfg: dict, fetched: dict, snap: dict, now: float) -> tuple[str, s
 
 
 def render_title(snap: dict, now: float) -> str:
-    cfg, fetched, bt = snap["cfg"], snap["fetched"], snap["bt"]
+    cfg, fetched, bt, modal = snap["cfg"], snap["fetched"], snap["bt"], snap["modal"]
     pinned_key = cfg.get("pinned", "")
 
     if pinned_key == "baseten":
         text, color = _bt_title(bt)
+        return f"{text} | color={color}" if color else text
+    if pinned_key == "modal":
+        text, color = _modal_pinned_title(modal)
         return f"{text} | color={color}" if color else text
     if pinned_key == "local":
         fresh = snap["local"] if snap["local"] and now - snap["local_at"] <= stale_after(cfg["usage_interval"]) else None
@@ -1502,14 +1923,20 @@ def render_title(snap: dict, now: float) -> str:
         text = title_preview(pinned, fresh)
         return f"{text} | color=red" if pinned.get("impaired") else text
 
-    # Nothing pinned: compact summary of all three.
+    # Nothing pinned: compact summary of all sections.
     bt_text, bt_color = _bt_title(bt)
+    modal_text, modal_color = _modal_title(modal)
     ec2_text, ec2_color = _ec2_title(cfg, fetched, snap, now)
     ec2_short = ec2_text.split(SEP)[0] if ec2_text else ""   # just "EC2: 2/2 up"
     local = snap["local"] if snap["local"] and now - snap["local_at"] <= stale_after(cfg["usage_interval"]) else None
     local_short = f"Mac: CPU {local['cpu_pct']}%" if local and local.get("cpu_pct") is not None else ""
-    text = SEP.join(t for t in (bt_text, ec2_short, local_short) if t)
-    color = bt_color or ec2_color
+    text = SEP.join(t for t in (bt_text, modal_text, ec2_short, local_short) if t)
+    colors = (bt_color, modal_color, ec2_color)
+    color = (
+        next((c for c in colors if c == "red"), "")
+        or next((c for c in colors if c == "orange"), "")
+        or next((c for c in colors if c == "green"), "")
+    )
     return f"{text} | color={color}" if color else text
 
 
@@ -1566,6 +1993,192 @@ def render_baseten(snap: dict, me: str) -> list[str]:
         lines.append("--All Projects")
         for pr in bt["projects"]:
             lines.append(f"----{pr['name']} ({pr['project_id']}) | href=https://app.baseten.co/training/{pr['project_id']}")
+    return lines
+
+
+def _modal_app_lines(app: dict, me: str, indent: str = "--") -> list[str]:
+    lines: list[str] = []
+    aid = app.get("app_id", "")
+    name = app.get("description") or aid
+    state = app.get("state") or "unknown"
+    state_l = state.lower()
+    tasks = app.get("tasks_int", 0)
+    gpu_label = app.get("gpu_label", "")
+    elapsed = elapsed_time(app.get("created_at", ""))
+    spend = app.get("spend_today")
+    spend_str = (
+        f" · {_format_usd(spend['total'])} today"
+        if spend and spend.get("total", 0) >= 0.01
+        else ""
+    )
+
+    if state_l in ("initializing...", "stopping..."):
+        icon = sf_icon("circle.fill", ORANGE)
+    elif tasks > 0 or state_l in ("ephemeral", "ephemeral (detached)"):
+        icon = sf_icon("circle.fill", GREEN)
+    elif state_l == "deployed":
+        icon = sf_icon("circle.fill", GREY)
+    else:
+        icon = sf_icon("circle", GREY)
+
+    if tasks > 0:
+        state_label = f"{tasks} {'task' if tasks == 1 else 'tasks'}"
+    elif state_l == "deployed":
+        state_label = "deployed (idle)"
+    else:
+        state_label = state
+
+    gpu_part = f" [{gpu_label}]" if gpu_label else ""
+    elapsed_part = f" · {elapsed}" if elapsed else ""
+    url = f"https://modal.com/id/{aid}"
+    lines.append(f"{indent}{name} — {state_label}{elapsed_part}{gpu_part}{spend_str} | {icon} href={url}")
+
+    sub = indent + "--"
+    sep = sub + "---"
+    lines.append(f"{sub}App ID: {aid} | font=monospace size=12")
+    lines.append(f"{sub}State: {state} ({tasks} running) | size=12")
+    for fn_line in app.get("fn_summaries", []):
+        lines.append(f"{sub}{fn_line} | size=12")
+    if app.get("created_by"):
+        lines.append(f"{sub}Launched by: {app['created_by']} | size=12")
+    if elapsed:
+        lines.append(f"{sub}Created: {app.get('created_at', '')} ({elapsed} ago) | size=12")
+    elif app.get("created_at"):
+        lines.append(f"{sub}Created: {app['created_at']} | size=12")
+    if app.get("stopped_at"):
+        lines.append(f"{sub}Stopped: {app['stopped_at']} | size=12")
+    if spend and spend.get("total", 0) > 0:
+        res_bits = ", ".join(
+            f"{r} {_format_usd(c)}"
+            for r, c in sorted(spend["resources"].items(), key=lambda kv: -kv[1])
+            if c >= 0.005
+        )
+        detail = f" ({res_bits})" if res_bits else ""
+        lines.append(f"{sub}Today's spend: {_format_usd(spend['total'])}{detail} | size=12")
+
+    app_containers = app.get("containers", [])
+    if app_containers:
+        lines.append(sep)
+        for c in app_containers:
+            cid = c.get("container_id", "")
+            up = elapsed_time(c.get("start_time", ""))
+            up_str = f" · up {up}" if up else ""
+            lines.append(f"{sub}Container {cid[:16]}…{up_str} | font=monospace size=12")
+            lines.append(f"{sub}--View Logs (Terminal) | {me} param2=--modal-container-logs param3={cid} terminal=false")
+            lines.append(f"{sub}--Shell (Terminal) | {me} param2=--modal-shell param3={cid} terminal=false")
+            lines.append(f"{sub}--■ Stop Container… | {me} param2=--modal-stop-container param3={cid} terminal=false")
+
+    lines.append(sep)
+    lines.append(f"{sub}Open in Modal Dashboard | href={url}")
+    if MODAL_APP_ID_RE.fullmatch(aid):
+        lines.append(f"{sub}Stream App Logs (Terminal) | {me} param2=--modal-app-logs param3={aid} terminal=false")
+        lines.append(f"{sub}Copy App ID | bash=/bin/bash param1=-c param2='echo -n {aid} | pbcopy' terminal=false")
+        if state_l != "stopped":
+            lines.append(f"{sub}■ Stop App… | {me} param2=--modal-stop-app param3={aid} terminal=false")
+    return lines
+
+
+def render_modal(snap: dict, me: str) -> list[str]:
+    modal = snap["modal"]
+    pinned = snap["cfg"].get("pinned") == "modal"
+    head_click = f"{me} param2={'--aws-unpin' if pinned else '--aws-pin param3=modal'} terminal=false"
+    head_text, _ = _modal_title(modal)
+    if head_text.startswith("Modal: "):
+        suffix = head_text[7:]
+    elif modal.get("at") and not modal.get("configured"):
+        suffix = "not configured"
+    else:
+        suffix = "loading…"
+    scope = f" ({modal['workspace']})" if modal.get("workspace") else ""
+    lines = [f"Modal{scope} — {suffix} | {head_click}{' checked=true' if pinned else ''}"]
+
+    if not modal.get("at"):
+        lines.append("--Loading… | color=gray size=12")
+        return lines
+
+    if not modal.get("configured"):
+        lines.append("--Not configured (install modal or run `modal setup`) | size=12 color=gray")
+        if shutil.which("modal") or shutil.which("uvx"):
+            lines.append(f"--Set up Modal (Terminal)… | {me} param2=--modal-setup terminal=false")
+        return lines
+
+    if modal.get("auth_error"):
+        lines.append("--🔐 Modal sign-in required | color=orange")
+        lines.append(f"--{modal['error']} | size=12")
+        lines.append(f"--Set up / Sign in (modal setup)… | {me} param2=--modal-setup terminal=false")
+        return lines
+
+    if modal.get("error"):
+        lines.append(f"--⚠️ {modal['error']} | color=red size=12")
+        return lines
+
+    today = modal.get("today_spend")
+    bsum = modal.get("billing_summary")
+    if today is not None or bsum:
+        parts = []
+        if today is not None:
+            parts.append(f"Today {_format_usd(today['total'])}")
+        if bsum and bsum.get("metered_cost") is not None:
+            parts.append(f"Month {_format_usd(bsum['metered_cost'])} metered")
+        lines.append(f"--Spend: {' · '.join(parts)} | size=12")
+        if today is not None:
+            lines.append(f"----Today total: {_format_usd(today['total'])} | size=12")
+            for res, cost in sorted(today.get("resources", {}).items(), key=lambda kv: -kv[1]):
+                if cost >= 0.001:
+                    lines.append(f"------{res}: {_format_usd(cost)} | size=12")
+        if bsum:
+            lines.append(f"----This month metered: {_format_usd(bsum.get('metered_cost'))} | size=12")
+            for k, v in sorted(
+                (bsum.get("metered_cost_breakdown") or {}).items(),
+                key=lambda kv: -(_safe_float(kv[1]) or 0.0),
+            ):
+                fv = _safe_float(v)
+                if fv and fv > 0:
+                    lines.append(f"------{k.replace('_', ' ').title()}: {_format_usd(fv)} | size=12")
+            for k, v in (bsum.get("adjustments") or {}).items():
+                fv = _safe_float(v)
+                if fv and fv != 0:
+                    lines.append(f"------{k.replace('_', ' ').title()}: {_format_usd(fv, signed=True)} | size=12")
+            lines.append(f"----Billed total: {_format_usd(bsum.get('billed_cost'))} | size=12")
+
+    apps = modal.get("apps", [])
+    running_apps = [a for a in apps if a.get("active")]
+    deployed_idle = [a for a in apps if not a.get("active") and (a.get("state") or "").lower() != "stopped"]
+    stopped_apps = [a for a in apps if (a.get("state") or "").lower() == "stopped"]
+
+    if not running_apps and not deployed_idle:
+        lines.append("--No active or deployed apps | size=12")
+    for app in running_apps + deployed_idle:
+        lines.extend(_modal_app_lines(app, me, indent="--"))
+
+    app_ids = {a.get("app_id") for a in apps}
+    orphan_containers = [c for c in modal.get("containers", []) if c.get("app_id") not in app_ids]
+    for c in orphan_containers:
+        cid = c.get("container_id", "")
+        cname = c.get("app_name") or c.get("app_id") or cid
+        up = elapsed_time(c.get("start_time", ""))
+        up_str = f" · up {up}" if up else ""
+        lines.append(f"--{cname} — running{up_str} | {sf_icon('circle.fill', GREEN)}")
+        lines.append(f"----Container: {cid} | font=monospace size=12")
+        lines.append(f"----View Logs (Terminal) | {me} param2=--modal-container-logs param3={cid} terminal=false")
+        lines.append(f"----Shell (Terminal) | {me} param2=--modal-shell param3={cid} terminal=false")
+        lines.append(f"----■ Stop Container… | {me} param2=--modal-stop-container param3={cid} terminal=false")
+
+    if stopped_apps:
+        lines.append("-----")
+        lines.append(f"--Recent Stopped ({len(stopped_apps)})")
+        for app in stopped_apps[:10]:
+            lines.extend(_modal_app_lines(app, me, indent="----"))
+
+    ws = modal.get("workspace") or ""
+    env_name = modal.get("env") or "main"
+    dash_url = f"https://modal.com/apps/{ws}/{env_name}" if ws else "https://modal.com/apps"
+    lines.append("-----")
+    lines.append(f"--Open Modal Dashboard | href={dash_url}")
+    if pinned:
+        lines.append(f"--Unpin from menu bar | {me} param2=--aws-unpin terminal=false")
+    else:
+        lines.append(f"--Pin to menu bar | {me} param2=--aws-pin param3=modal terminal=false")
     return lines
 
 
@@ -1709,15 +2322,21 @@ def render(snap: dict) -> str:
     lines: list[str] = [render_title(snap, now), "---"]
     lines += render_baseten(snap, me)
     lines.append("---")
+    lines += render_modal(snap, me)
+    lines.append("---")
     lines += render_aws(snap, me, now)
     lines.append("---")
     lines += render_local(snap, me, now)
 
     lines.append("---")
     bt_age = f"Baseten {now - snap['bt']['at']:.0f}s ago" if snap["bt"]["at"] else "Baseten loading"
+    modal_age = ""
+    if snap["modal"].get("configured"):
+        modal_age = f"Modal {now - snap['modal']['at']:.0f}s ago" if snap["modal"].get("at") else "Modal loading"
     ec2_age = f"EC2 {now - snap['last_poll']:.0f}s ago" if snap["last_poll"] else "EC2 loading"
     interval = snap["cfg"]["usage_interval"]
-    lines.append(f"Polled: {bt_age} · {ec2_age} · usage every {interval}s | size=11 color=gray")
+    ages = " · ".join(x for x in (bt_age, modal_age, ec2_age) if x)
+    lines.append(f"Polled: {ages} · usage every {interval}s | size=11 color=gray")
     lines.append(f"Usage refresh: every {interval}s")
     for choice in USAGE_INTERVAL_CHOICES:
         flag = " checked=true" if choice == interval else ""
@@ -1750,6 +2369,29 @@ def stream_forever() -> None:
                     state.bt = {"jobs": [], "projects": [], "error": f"poll failed: {exc}"[:200], "at": time.time()}
             time.sleep(TRUSS_POLL_INTERVAL)
 
+    def modal_poller():
+        while True:
+            try:
+                state.poll_modal()
+            except Exception as exc:
+                with state.lock:
+                    state.modal = {
+                        "configured": True,
+                        "workspace": "",
+                        "env": "",
+                        "apps": [],
+                        "containers": [],
+                        "billing_summary": None,
+                        "today_spend": None,
+                        "app_spend": {},
+                        "error": f"poll failed: {exc}"[:200],
+                        "auth_error": False,
+                        "at": time.time(),
+                    }
+            with state.lock:
+                unhealthy = bool(state.modal.get("error")) or state.modal.get("auth_error")
+            time.sleep(MODAL_RETRY_INTERVAL if unhealthy else MODAL_POLL_INTERVAL)
+
     def local_poller():
         while True:
             started = time.time()
@@ -1762,6 +2404,7 @@ def stream_forever() -> None:
 
     threading.Thread(target=poller, daemon=True, name="ec2-poller").start()
     threading.Thread(target=bt_poller, daemon=True, name="truss-poller").start()
+    threading.Thread(target=modal_poller, daemon=True, name="modal-poller").start()
     threading.Thread(target=local_poller, daemon=True, name="local-poller").start()
 
     # First frame right away so the menu bar is not blank while things load.
@@ -1848,10 +2491,11 @@ def notify(message: str, title: str = "Baseten Monitor") -> None:
     )
 
 
-def _confirm_dialog(message: str, button: str) -> bool:
+def _confirm_dialog(message: str, button: str, title: str = "AWS Dev Boxes") -> bool:
     message = message.replace('"', '\\"')
+    title = title.replace('"', '\\"')
     script = (
-        f'display dialog "{message}" with title "AWS Dev Boxes" '
+        f'display dialog "{message}" with title "{title}" '
         f'buttons {{"Cancel", "{button}"}} default button "Cancel" '
         f'cancel button "Cancel" with icon caution'
     )
@@ -1911,6 +2555,79 @@ def action(name: str, instance_id: str, host: str = "") -> None:
             return
         # Restart the stream so the menu bar switches right away.
         subprocess.run(["/usr/bin/open", "-g", "swiftbar://refreshplugin?name=monitor"], capture_output=True)
+        return
+
+    if name.startswith("--modal-"):
+        base = _modal_base_cmd()
+        if base is None:
+            if shutil.which("uvx"):
+                base = ["uvx", "modal"]
+            else:
+                notify("Modal CLI (modal or uvx) not found in PATH")
+                return
+        resolved = [shutil.which(base[0]) or base[0], *base[1:]]
+        env_prefix: list[str] = []
+        if cfg.get("modal_profile") or cfg.get("modal_env"):
+            env_prefix = ["/usr/bin/env"]
+            if cfg.get("modal_profile"):
+                env_prefix.append(f"MODAL_PROFILE={cfg['modal_profile']}")
+            if cfg.get("modal_env"):
+                env_prefix.append(f"MODAL_ENVIRONMENT={cfg['modal_env']}")
+
+        if name == "--modal-setup":
+            run_interactive(env_prefix + resolved + ["setup"], "Modal setup", after=REFRESH_SELF)
+            return
+        if name == "--modal-app-logs":
+            if not MODAL_APP_ID_RE.fullmatch(instance_id):
+                notify(f"Invalid Modal app ID: {instance_id[:40]}")
+                return
+            run_interactive(env_prefix + resolved + ["app", "logs", instance_id, "-f"], f"Modal logs {instance_id}")
+            return
+        if name == "--modal-container-logs":
+            if not MODAL_CONTAINER_ID_RE.fullmatch(instance_id):
+                notify(f"Invalid Modal container ID: {instance_id[:40]}")
+                return
+            run_interactive(
+                env_prefix + resolved + ["container", "logs", instance_id, "-f"],
+                f"Modal container {instance_id}",
+            )
+            return
+        if name == "--modal-shell":
+            if not MODAL_CONTAINER_ID_RE.fullmatch(instance_id):
+                notify(f"Invalid Modal container ID: {instance_id[:40]}")
+                return
+            run_interactive(env_prefix + resolved + ["shell", instance_id], f"Modal shell {instance_id}")
+            return
+        if name == "--modal-stop-app":
+            if not MODAL_APP_ID_RE.fullmatch(instance_id):
+                notify(f"Invalid Modal app ID: {instance_id[:40]}")
+                return
+            if not _confirm_dialog(
+                f"Stop Modal app {instance_id}?\n\nAny running containers for this app will be terminated.",
+                "Stop App",
+                title="Modal",
+            ):
+                return
+            code, _, stderr = _run_modal(base, ["app", "stop", instance_id, "--yes"], cfg)
+            notify(f"Stopped {instance_id}" if code == 0 else f"Stop failed: {stderr.strip()[-160:]}")
+            if code == 0:
+                subprocess.run(REFRESH_SELF, capture_output=True)
+            return
+        if name == "--modal-stop-container":
+            if not MODAL_CONTAINER_ID_RE.fullmatch(instance_id):
+                notify(f"Invalid Modal container ID: {instance_id[:40]}")
+                return
+            if not _confirm_dialog(
+                f"Stop Modal container {instance_id}?\n\nAnything running inside this container will be interrupted.",
+                "Stop Container",
+                title="Modal",
+            ):
+                return
+            code, _, stderr = _run_modal(base, ["container", "stop", instance_id, "--yes"], cfg)
+            notify(f"Stopped {instance_id}" if code == 0 else f"Stop failed: {stderr.strip()[-160:]}")
+            if code == 0:
+                subprocess.run(REFRESH_SELF, capture_output=True)
+            return
         return
 
     if not INSTANCE_ID_RE.fullmatch(instance_id):
@@ -2075,6 +2792,10 @@ def setup() -> None:
         lines.append(f"BTMON_PINNED={existing['pinned']}")
     if existing.get("usage_interval", DEFAULT_USAGE_INTERVAL) != DEFAULT_USAGE_INTERVAL:
         lines.append(f"BTMON_USAGE_INTERVAL={existing['usage_interval']}")
+    if existing.get("modal_profile"):
+        lines.append(f"MODAL_PROFILE={existing['modal_profile']}")
+    if existing.get("modal_env"):
+        lines.append(f"MODAL_ENVIRONMENT={existing['modal_env']}")
 
     os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
     fd = os.open(CONFIG_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -2085,7 +2806,10 @@ def setup() -> None:
     subprocess.run(["/usr/bin/open", "-g", "swiftbar://refreshplugin?name=monitor"], capture_output=True)
 
 
-INSTANCE_ACTIONS = {"--aws-start", "--aws-stop", "--aws-ssm", "--aws-ssh", "--aws-htop", "--aws-pin", "--aws-usage-interval"}
+INSTANCE_ACTIONS = {
+    "--aws-start", "--aws-stop", "--aws-ssm", "--aws-ssh", "--aws-htop", "--aws-pin", "--aws-usage-interval",
+    "--modal-app-logs", "--modal-container-logs", "--modal-shell", "--modal-stop-app", "--modal-stop-container",
+}
 
 if __name__ == "__main__":
     args = sys.argv[1:]
@@ -2093,7 +2817,7 @@ if __name__ == "__main__":
         action(args[0], args[1], args[2] if len(args) == 3 else "")
     elif len(args) == 2 and args[0] == "--open-wandb":
         open_wandb_run(args[1])
-    elif args in (["--aws-login"], ["--aws-unpin"], ["--aws-configure-sso"]):
+    elif args in (["--aws-login"], ["--aws-unpin"], ["--aws-configure-sso"], ["--modal-setup"]):
         action(args[0], "")
     elif args == ["--aws-setup"]:
         if sys.stdin.isatty():
@@ -2104,6 +2828,7 @@ if __name__ == "__main__":
         # Debug helper: one EC2 poll, a few seconds of metrics, one frame.
         st = State()
         threading.Thread(target=st.poll_baseten, daemon=True).start()
+        threading.Thread(target=st.poll_modal, daemon=True).start()
         threading.Thread(target=st.poll_local, daemon=True).start()
         st.poll_ec2()
         time.sleep(float(os.environ.get("BTMON_ONCE_WAIT", "5")))
