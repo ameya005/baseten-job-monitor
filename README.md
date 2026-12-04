@@ -1,12 +1,13 @@
 # Baseten Job Monitor
 
-One macOS menu bar item for [SwiftBar](https://github.com/swiftbar/SwiftBar) that shows three things in a single dropdown:
+One macOS menu bar item for [SwiftBar](https://github.com/swiftbar/SwiftBar) that shows four things in a single dropdown:
 
 - **Baseten** — your [Baseten](https://www.baseten.co/) training jobs, polled every minute.
+- **Modal** — your [Modal](https://modal.com/) active apps, running containers, GPU counts, and today's/monthly spend, polled every minute.
 - **AWS Dev Boxes** — your EC2 dev boxes, with CPU, RAM, disk, and GPU usage and a table of what is running on each one, streamed over SSH every 10 seconds by default (set it to 2 seconds for an `htop`-like live view).
 - **This Mac** — the same usage bars and process table for the machine you are sitting at.
 
-The plugin is `monitor.py`. Click any section header (a box, the Mac, or the Baseten line) to pin it to the menu bar; click it again to unpin and go back to the combined summary.
+The plugin is `monitor.py`. Click any section header (a box, the Mac, Baseten, or Modal) to pin it to the menu bar; click it again to unpin and go back to the combined summary.
 
 `baseten.1m.py` is the original Baseten-only plugin. Install it instead of `monitor.py` if you only want job status and nothing else.
 
@@ -23,11 +24,20 @@ The plugin is `monitor.py`. Click any section header (a box, the Mac, or the Bas
 - Copy job IDs to clipboard
 - Browse all training projects
 
+### Modal apps, GPUs, and spend (optional)
+
+- Automatically enabled when `modal` is installed or `uvx` + `~/.modal.toml` (or `MODAL_TOKEN_ID`) are present — no extra config needed
+- Active GPU count and running task count in the menu bar (`Modal: 1 running (2 GPUs)`)
+- Per-app status, GPU hardware config (`[2xH200]`, `[8xB200+]`, etc.), running containers, and elapsed runtime
+- Daily and month-to-date spend summary broken down by resource (`H200`, `B200`, `CPU`, `Memory`, etc.) and per app
+- Submenu actions: open in the Modal dashboard, stream app/container logs in Terminal, open a shell into a running container, copy app ID, or stop a running app/container (with a confirmation dialog)
+- Recent stopped apps collapsed in a submenu so finished or failed runs stay easy to inspect
+
 ### Menu bar title
 
-- With nothing pinned the title is a compact summary of all three, e.g. `BT: 12 running (12 GPUs)  ·  EC2: 2/2 up  ·  Mac: CPU 17%`.
+- With nothing pinned the title is a compact summary, e.g. `BT: 8 running (26 GPUs)  ·  Modal: 1 running (2 GPUs)  ·  EC2: 2/2 up  ·  Mac: CPU 17%`.
 - Pin a dev box and the title becomes its instance type, short name, and live CPU, RAM, and VRAM, e.g. `g6.4xlarge  ·  Ishaan-exte…  ·  CPU 21%  ·  RAM 35%  ·  VRAM 6%`.
-- Pin the Mac to see `Ishaan’s MacBoo…  ·  CPU 17%  ·  RAM 68%`, or pin Baseten to see just `BT: 12 running (12 GPUs)`.
+- Pin the Mac to see `Ishaan’s MacBoo…  ·  CPU 17%  ·  RAM 68%`, pin Baseten to see `BT: 12 running (12 GPUs)`, or pin Modal to see `Modal: 1 running (2 GPUs)  ·  Today $8.88`.
 - The pinned item shows a checkmark in the dropdown. **Pin to menu bar** / **Unpin from menu bar** are also in each item's submenu.
 
 ### AWS dev boxes (optional)
@@ -57,6 +67,7 @@ The **Usage refresh** item at the bottom of the dropdown picks how often usage i
 - Python 3.9+ (the macOS system Python works)
 - [SwiftBar](https://github.com/swiftbar/SwiftBar)
 - For the Baseten section: [Truss CLI](https://docs.baseten.co/truss/overview) installed and authenticated. Without it the section just shows an error; the rest keeps working.
+- For the Modal section: [Modal CLI](https://modal.com/docs/guide) installed (`pip install modal` / `uv tool install modal`) or `uvx` with `~/.modal.toml` configured (`modal setup`).
 - For AWS dev boxes: [AWS CLI v2](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html) installed and signed in (`aws login` or `aws sso login`)
 
 ## Installation
@@ -113,8 +124,10 @@ AWS_REGION=us-east-2          # optional; defaults to the profile's region
 BTMON_DEV_BOXES=i-0123456789abcdef0,my-box-name   # instance IDs or Name tags
 BTMON_SSH_USER=ubuntu         # optional; blank means rely on ~/.ssh/config
 BTMON_SSH_KEY=~/.ssh/my-key.pem   # optional; passed to `ssh -i`, must be mode 0600
-BTMON_PINNED=i-0123456789abcdef0  # optional; set by "Pin to menu bar". Also accepts "local" (this Mac) or "baseten"
+BTMON_PINNED=i-0123456789abcdef0  # optional; set by "Pin to menu bar". Also accepts "local", "baseten", or "modal"
 BTMON_USAGE_INTERVAL=10           # optional; 2, 5, 10, 30, or 60 seconds. Set by "Usage refresh" in the dropdown
+# MODAL_PROFILE=my-workspace      # optional; override active Modal profile
+# MODAL_ENVIRONMENT=main          # optional; override active Modal environment
 ```
 
 Any of those keys can also be set as environment variables, which take priority over the file.
@@ -138,7 +151,7 @@ The plugin only needs read access to EC2 (`ec2:DescribeInstances`, `ec2:Describe
 
 ### Refresh interval
 
-`monitor.py` is a SwiftBar "streamable" plugin, so it has no interval in its name. The usage sampling and redraw interval is chosen from the dropdown (**Usage refresh**, default 10 s). The Baseten and EC2 state polls are constants in the file: `TRUSS_POLL_INTERVAL` and `EC2_POLL_INTERVAL` (both 60 s).
+`monitor.py` is a SwiftBar "streamable" plugin, so it has no interval in its name. The usage sampling and redraw interval is chosen from the dropdown (**Usage refresh**, default 10 s). The Baseten, Modal, and EC2 state polls are constants in the file: `TRUSS_POLL_INTERVAL`, `MODAL_POLL_INTERVAL`, and `EC2_POLL_INTERVAL` (all 60 s).
 
 For the Baseten-only plugin, the filename controls the refresh interval — `1m` means every 1 minute. Rename the file to change it:
 
